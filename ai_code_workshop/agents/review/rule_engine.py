@@ -552,6 +552,228 @@ class PrintStatementRule(PatternRule):
     message_template = "发现print语句，请考虑使用logging模块"
 
 
+@register_rule
+class InsecureYamlLoadRule(PatternRule):
+    """不安全的yaml.load规则"""
+    rule_id = "insecure_yaml_load"
+    rule_name = "不安全的yaml.load"
+    description = "yaml.load在没有指定SafeLoader的情况下可能导致任意代码执行"
+    severity = RuleSeverity.HIGH
+    category = RuleCategory.SECURITY
+    
+    pattern = r'yaml\.load\s*\([^,)]+(?![^,)]*Loader\s*=\s*SafeLoader)'
+    message_template = "发现不安全的yaml.load调用: {match}"
+    suggested_fix_template = "使用yaml.safe_load或显式指定Loader=yaml.SafeLoader"
+
+
+@register_rule
+class TempfileMktempRule(FunctionCallRule):
+    """不推荐使用tempfile.mktemp规则"""
+    rule_id = "tempfile_mktemp"
+    rule_name = "不推荐使用tempfile.mktemp"
+    description = "tempfile.mktemp已被弃用，存在竞态条件漏洞"
+    severity = RuleSeverity.MEDIUM
+    category = RuleCategory.SECURITY
+    
+    dangerous_functions = ["tempfile.mktemp"]
+
+
+@register_rule
+class WeakCryptoRule(PatternRule):
+    """弱加密算法规则"""
+    rule_id = "weak_crypto"
+    rule_name = "弱加密算法使用"
+    description = "使用了被认为是不安全的加密算法"
+    severity = RuleSeverity.HIGH
+    category = RuleCategory.SECURITY
+    
+    pattern = r'(?:hashlib\.(?:md5|sha1)|Crypto\.Cipher\.(?:ARC2|ARC4|Blowfish|DES|CAST|RC2|RC4)\b)'
+    message_template = "发现弱加密算法使用: {match}"
+    suggested_fix_template = "使用更强的加密算法，如SHA-256、AES-256-GCM等"
+
+
+@register_rule
+class InsecureRequestsRule(PatternRule):
+    """禁用SSL验证的请求规则"""
+    rule_id = "insecure_requests"
+    rule_name = "禁用SSL验证的请求"
+    description = "设置verify=False会禁用SSL证书验证，容易受到中间人攻击"
+    severity = RuleSeverity.HIGH
+    category = RuleCategory.SECURITY
+    
+    pattern = r'requests\.(?:get|post|put|delete|patch|head|options|Session\.request)\s*\([^)]*verify\s*=\s*False'
+    message_template = "发现禁用SSL验证的请求: {match}"
+    suggested_fix_template = "不要设置verify=False。如果需要使用自签名证书，指定CA证书路径"
+
+
+@register_rule
+class BareExceptRule(PatternRule):
+    """裸except规则"""
+    rule_id = "bare_except"
+    rule_name = "裸except语句"
+    description = "使用裸except会捕获所有异常，包括KeyboardInterrupt和SystemExit"
+    severity = RuleSeverity.HIGH
+    category = RuleCategory.CORRECTNESS
+    
+    pattern = r'except\s*:'
+    message_template = "发现裸except语句"
+    suggested_fix_template = "使用具体的异常类型，如except Exception: 或更好的，捕获你预期的特定异常类型"
+
+
+@register_rule
+class MutableDefaultArgRule(PatternRule):
+    """可变默认参数规则"""
+    rule_id = "mutable_default_arg"
+    rule_name = "可变默认参数"
+    description = "使用可变对象（如列表或字典）作为默认参数是一个常见的Python陷阱"
+    severity = RuleSeverity.HIGH
+    category = RuleCategory.CORRECTNESS
+    
+    pattern = r'def\s+\w+\s*\([^)]*=\s*(\[\]|\{\})\s*[,)]'
+    message_template = "发现可变默认参数: {match}"
+    suggested_fix_template = "使用None作为默认值，在函数内部创建可变对象。例如：def func(arg=None): if arg is None: arg = []"
+
+
+@register_rule
+class WildcardImportRule(PatternRule):
+    """通配符导入规则"""
+    rule_id = "wildcard_import"
+    rule_name = "通配符导入"
+    description = "通配符导入（from module import *）会导致命名空间污染"
+    severity = RuleSeverity.MEDIUM
+    category = RuleCategory.STYLE
+    
+    pattern = r'from\s+\w+\s+import\s+\*'
+    message_template = "发现通配符导入: {match}"
+    suggested_fix_template = "使用明确的导入列表，或导入模块后通过模块访问"
+
+
+@register_rule
+class AssertUsageRule(PatternRule):
+    """assert语句规则"""
+    rule_id = "assert_usage"
+    rule_name = "assert语句使用"
+    description = "assert语句在Python解释器使用-O优化标志时会被移除"
+    severity = RuleSeverity.MEDIUM
+    category = RuleCategory.BEST_PRACTICE
+    
+    pattern = r'\bassert\s*\('
+    message_template = "发现assert语句"
+    suggested_fix_template = "对于关键的运行时检查，使用显式的条件检查和异常抛出"
+
+
+@register_rule
+class GlobalKeywordRule(PatternRule):
+    """global关键字规则"""
+    rule_id = "global_keyword"
+    rule_name = "global关键字使用"
+    description = "使用global关键字通常表示设计问题"
+    severity = RuleSeverity.MEDIUM
+    category = RuleCategory.MAINTAINABILITY
+    
+    pattern = r'\bglobal\s+\w+'
+    message_template = "发现global关键字使用: {match}"
+    suggested_fix_template = "考虑使用类来封装状态，或使用参数传递数据"
+
+
+@register_rule
+class NestedLoopsRule(PatternRule):
+    """多层嵌套循环规则"""
+    rule_id = "nested_loops"
+    rule_name = "多层嵌套循环"
+    description = "三层或更多层嵌套循环可能导致高时间复杂度"
+    severity = RuleSeverity.MEDIUM
+    category = RuleCategory.PERFORMANCE
+    
+    pattern = r'for\s+\w+\s+in\s+[^:]+:\s*\n\s+for\s+\w+\s+in\s+[^:]+:\s*\n\s+for\s+\w+\s+in'
+    message_template = "发现三层或更多层嵌套循环"
+    suggested_fix_template = "考虑使用更高效的算法、向量化操作或数据结构优化"
+
+
+@register_rule
+class InefficientStringConcatRule(PatternRule):
+    """循环中字符串拼接规则"""
+    rule_id = "inefficient_string_concat"
+    rule_name = "循环中的字符串拼接"
+    description = "在循环中使用+=进行字符串拼接效率低下"
+    severity = RuleSeverity.MEDIUM
+    category = RuleCategory.PERFORMANCE
+    
+    pattern = r'for\s+\w+\s+in\s+[^:]+:\s*\n\s+\w+\s*\+=\s*[\'"]'
+    message_template = "发现循环中的字符串拼接"
+    suggested_fix_template = "使用列表收集所有字符串片段，最后用str.join()一次性拼接"
+
+
+@register_rule
+class LineTooLongRule(PatternRule):
+    """行过长规则"""
+    rule_id = "line_too_long"
+    rule_name = "行过长"
+    description = "行长度超过80字符可能降低可读性"
+    severity = RuleSeverity.LOW
+    category = RuleCategory.STYLE
+    
+    pattern = r'.{81,}'
+    message_template = "行长度超过80字符"
+    suggested_fix_template = "将长行拆分为多行，使用括号隐式续行"
+
+
+@register_rule
+class TodoCommentRule(PatternRule):
+    """TODO注释规则"""
+    rule_id = "todo_comment"
+    rule_name = "TODO/FIXME注释"
+    description = "代码中存在待办事项"
+    severity = RuleSeverity.INFO
+    category = RuleCategory.DOCUMENTATION
+    
+    pattern = r'(?:#\s*TODO|#\s*FIXME|#\s*HACK|#\s*XXX)'
+    message_template = "发现待办事项注释"
+    suggested_fix_template = "记录这些待办事项，制定计划处理"
+
+
+@register_rule
+class RelativeImportRule(PatternRule):
+    """相对导入规则"""
+    rule_id = "relative_import"
+    rule_name = "相对导入"
+    description = "相对导入在某些情况下可能导致问题"
+    severity = RuleSeverity.LOW
+    category = RuleCategory.STYLE
+    
+    pattern = r'from\s+\.\.+\w+'
+    message_template = "发现相对导入: {match}"
+    suggested_fix_template = "考虑使用绝对导入，或者确保包结构正确设置"
+
+
+@register_rule
+class SingleLetterVariableRule(PatternRule):
+    """单字母变量名规则"""
+    rule_id = "single_letter_variable"
+    rule_name = "单字母变量名"
+    description = "单字母变量名（除了常见的i, j, k）可能降低代码可读性"
+    severity = RuleSeverity.LOW
+    category = RuleCategory.STYLE
+    
+    pattern = r'\b(?:for\s+|,\s*|=\s*)([a-df-zA-Z])\s*(?:=|,|:|\n)'
+    message_template = "发现单字母变量名"
+    suggested_fix_template = "使用更有描述性的变量名，使代码自文档化"
+
+
+@register_rule
+class RangeLenPatternRule(PatternRule):
+    """range(len())模式规则"""
+    rule_id = "range_len_pattern"
+    rule_name = "range(len())模式"
+    description = "使用range(len(sequence))不如直接迭代序列或使用enumerate()高效"
+    severity = RuleSeverity.LOW
+    category = RuleCategory.PERFORMANCE
+    
+    pattern = r'for\s+\w+\s+in\s+range\s*\(\s*len\s*\('
+    message_template = "发现range(len())模式"
+    suggested_fix_template = "使用for item in sequence或for index, item in enumerate(sequence)替代"
+
+
 @dataclass
 class RuleSet:
     """规则集"""

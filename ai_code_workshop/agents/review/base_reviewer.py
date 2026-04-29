@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 from loguru import logger
 
@@ -316,6 +316,146 @@ class BaseReviewer(ABC):
                 merged.append(issue)
         
         return merged
+    
+    def _scan_patterns(
+        self,
+        source_code: str,
+        patterns: Dict[str, Dict[str, Any]],
+        default_category: str = "best_practice"
+    ) -> List[ReviewIssue]:
+        """
+        通用的模式扫描方法
+        
+        Args:
+            source_code: 源代码字符串
+            patterns: 模式字典，格式为 {pattern_id: {pattern, severity, title, description, suggested_fix}}
+            default_category: 默认类别
+        
+        Returns:
+            匹配到的问题列表
+        """
+        import re
+        
+        issues: List[ReviewIssue] = []
+        lines = source_code.split('\n')
+        
+        for pattern_id, pattern_info in patterns.items():
+            try:
+                pattern_str = pattern_info.get("pattern", "")
+                if not pattern_str:
+                    continue
+                
+                regex = re.compile(pattern_str, re.MULTILINE)
+                
+                for match in regex.finditer(source_code):
+                    line_number = self._get_line_number(source_code, match.start())
+                    
+                    issue = ReviewIssue(
+                        severity=pattern_info.get("severity", "medium"),
+                        category=pattern_info.get("category", default_category),
+                        title=pattern_info.get("title", f"模式匹配: {pattern_id}"),
+                        description=pattern_info.get("description", ""),
+                        line_number=line_number,
+                        code_snippet=self._get_code_snippet(lines, line_number) if line_number else None,
+                        suggested_fix=pattern_info.get("suggested_fix", ""),
+                        confidence=pattern_info.get("confidence", 0.8),
+                        source="pattern_matching"
+                    )
+                    issues.append(issue)
+                    
+            except re.error as e:
+                logger.warning(f"模式 {pattern_id} 正则表达式错误: {e}")
+            except Exception as e:
+                logger.warning(f"扫描模式 {pattern_id} 时出错: {e}")
+        
+        return issues
+    
+    def _get_line_number(self, source_code: str, char_index: int) -> Optional[int]:
+        """
+        根据字符索引获取行号
+        
+        Args:
+            source_code: 源代码
+            char_index: 字符索引
+        
+        Returns:
+            行号（从1开始）
+        """
+        if char_index < 0 or char_index >= len(source_code):
+            return None
+        
+        lines = source_code[:char_index + 1].split('\n')
+        return len(lines)
+    
+    def _count_lines(self, source_code: str) -> Tuple[int, int, int]:
+        """
+        计算代码行数统计
+        
+        Returns:
+            (代码行数, 注释行数, 空行数)
+        """
+        import re
+        
+        code_lines = 0
+        comment_lines = 0
+        blank_lines = 0
+        
+        in_docstring = False
+        docstring_quote = None
+        
+        lines = source_code.split('\n')
+        
+        for line in lines:
+            stripped = line.strip()
+            
+            if not stripped:
+                blank_lines += 1
+                continue
+            
+            if not in_docstring:
+                if stripped.startswith('"""') or stripped.startswith("'''"):
+                    quote = stripped[0:3]
+                    if stripped.endswith(quote) and len(stripped) > 3:
+                        comment_lines += 1
+                    else:
+                        in_docstring = True
+                        docstring_quote = quote
+                        comment_lines += 1
+                elif '#' in stripped:
+                    comment_lines += 1
+                else:
+                    code_lines += 1
+            else:
+                comment_lines += 1
+                if docstring_quote in stripped:
+                    in_docstring = False
+        
+        return code_lines, comment_lines, blank_lines
+    
+    def _calculate_severity_score(self, issues: List[ReviewIssue]) -> float:
+        """
+        根据问题计算严重程度分数
+        
+        Returns:
+            0.0 - 100.0 的分数，越高越好
+        """
+        severity_weights = {
+            "critical": 20,
+            "high": 10,
+            "medium": 5,
+            "low": 2,
+            "info": 1
+        }
+        
+        total_penalty = 0
+        for issue in issues:
+            sev = issue.severity.lower() if isinstance(issue.severity, str) else issue.severity.value.lower()
+            total_penalty += severity_weights.get(sev, 5)
+        
+        base_score = 100.0
+        score = max(0.0, min(100.0, base_score - total_penalty))
+        
+        return score
 
 
 class CompositeReviewer(BaseReviewer):
