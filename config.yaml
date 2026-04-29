@@ -1,0 +1,35 @@
+# 自进化AI代码工坊配置文件
+
+llm:
+  provider: "openai"
+  model: "gpt-4-turbo-preview"
+  base_url: null
+  max_tokens: 4096
+  temperature: 0.7
+  timeout: 60
+  max_retries: 3
+
+agent:
+  max_iterations: 5
+  enable_reflection: true
+  enable_knowledge_retrieval: true
+  retrieval_k: 5
+  parallel_execution: false
+
+knowledge:
+  persist_directory: "./data/knowledge"
+  embedding_model: "all-MiniLM-L6-v2"
+  vector_db: "chroma"
+  collection_name: "ai_code_workshop_knowledge"
+  auto_save: true
+  sync_interval: 300
+
+reflection:
+  enable_auto_reflection: true
+  reflection_strategy: "comprehensive"
+  max_experiences_to_keep: 1000
+  min_confidence_for_learning: 0.7
+  enable_principle_evolution: true
+
+log_level: "INFO"
+debug_mode: false
