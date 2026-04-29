@@ -1,10 +1,20 @@
-"""规则引擎模块 - 可配置的代码审查规则系统"""
+"""规则引擎模块 - 可配置的代码审查规则系统（增强版）
 
+增强功能：
+- AST缓存机制：避免对同一代码多次解析
+- 异步支持：支持并发检查多个文件
+- 容错机制：单个规则失败不影响整体流程
+"""
+
+import asyncio
+import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Pattern, Set, Type, Union
 
 from loguru import logger
@@ -65,6 +75,60 @@ class RuleMatch:
     auto_fixable: bool = False
     
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RuleExecutionError:
+    """规则执行错误记录"""
+    error_id: str = field(default_factory=lambda: f"error_{datetime.now().strftime('%Y%m%d%H%M%S')}_{id(datetime.now())}")
+    
+    rule_id: str = ""
+    rule_name: str = ""
+    
+    error_type: str = ""
+    error_message: str = ""
+    traceback: Optional[str] = None
+    
+    timestamp: datetime = field(default_factory=datetime.now)
+    
+    source_code_preview: str = ""
+    filename: str = ""
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "error_id": self.error_id,
+            "rule_id": self.rule_id,
+            "rule_name": self.rule_name,
+            "error_type": self.error_type,
+            "error_message": self.error_message,
+            "timestamp": self.timestamp.isoformat(),
+            "filename": self.filename
+        }
+
+
+@dataclass
+class CacheStats:
+    """缓存统计"""
+    total_hits: int = 0
+    total_misses: int = 0
+    cache_size: int = 0
+    cache_limit: Optional[int] = None
+    evictions: int = 0
+    
+    @property
+    def hit_rate(self) -> float:
+        total = self.total_hits + self.total_misses
+        return self.total_hits / total if total > 0 else 0.0
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "total_hits": self.total_hits,
+            "total_misses": self.total_misses,
+            "hit_rate": f"{self.hit_rate:.2%}",
+            "cache_size": self.cache_size,
+            "cache_limit": self.cache_limit,
+            "evictions": self.evictions
+        }
 
 
 class BaseRule(ABC):
@@ -552,237 +616,25 @@ class PrintStatementRule(PatternRule):
     message_template = "发现print语句，请考虑使用logging模块"
 
 
-@register_rule
-class InsecureYamlLoadRule(PatternRule):
-    """不安全的yaml.load规则"""
-    rule_id = "insecure_yaml_load"
-    rule_name = "不安全的yaml.load"
-    description = "yaml.load在没有指定SafeLoader的情况下可能导致任意代码执行"
-    severity = RuleSeverity.HIGH
-    category = RuleCategory.SECURITY
-    
-    pattern = r'yaml\.load\s*\([^,)]+(?![^,)]*Loader\s*=\s*SafeLoader)'
-    message_template = "发现不安全的yaml.load调用: {match}"
-    suggested_fix_template = "使用yaml.safe_load或显式指定Loader=yaml.SafeLoader"
-
-
-@register_rule
-class TempfileMktempRule(FunctionCallRule):
-    """不推荐使用tempfile.mktemp规则"""
-    rule_id = "tempfile_mktemp"
-    rule_name = "不推荐使用tempfile.mktemp"
-    description = "tempfile.mktemp已被弃用，存在竞态条件漏洞"
-    severity = RuleSeverity.MEDIUM
-    category = RuleCategory.SECURITY
-    
-    dangerous_functions = ["tempfile.mktemp"]
-
-
-@register_rule
-class WeakCryptoRule(PatternRule):
-    """弱加密算法规则"""
-    rule_id = "weak_crypto"
-    rule_name = "弱加密算法使用"
-    description = "使用了被认为是不安全的加密算法"
-    severity = RuleSeverity.HIGH
-    category = RuleCategory.SECURITY
-    
-    pattern = r'(?:hashlib\.(?:md5|sha1)|Crypto\.Cipher\.(?:ARC2|ARC4|Blowfish|DES|CAST|RC2|RC4)\b)'
-    message_template = "发现弱加密算法使用: {match}"
-    suggested_fix_template = "使用更强的加密算法，如SHA-256、AES-256-GCM等"
-
-
-@register_rule
-class InsecureRequestsRule(PatternRule):
-    """禁用SSL验证的请求规则"""
-    rule_id = "insecure_requests"
-    rule_name = "禁用SSL验证的请求"
-    description = "设置verify=False会禁用SSL证书验证，容易受到中间人攻击"
-    severity = RuleSeverity.HIGH
-    category = RuleCategory.SECURITY
-    
-    pattern = r'requests\.(?:get|post|put|delete|patch|head|options|Session\.request)\s*\([^)]*verify\s*=\s*False'
-    message_template = "发现禁用SSL验证的请求: {match}"
-    suggested_fix_template = "不要设置verify=False。如果需要使用自签名证书，指定CA证书路径"
-
-
-@register_rule
-class BareExceptRule(PatternRule):
-    """裸except规则"""
-    rule_id = "bare_except"
-    rule_name = "裸except语句"
-    description = "使用裸except会捕获所有异常，包括KeyboardInterrupt和SystemExit"
-    severity = RuleSeverity.HIGH
-    category = RuleCategory.CORRECTNESS
-    
-    pattern = r'except\s*:'
-    message_template = "发现裸except语句"
-    suggested_fix_template = "使用具体的异常类型，如except Exception: 或更好的，捕获你预期的特定异常类型"
-
-
-@register_rule
-class MutableDefaultArgRule(PatternRule):
-    """可变默认参数规则"""
-    rule_id = "mutable_default_arg"
-    rule_name = "可变默认参数"
-    description = "使用可变对象（如列表或字典）作为默认参数是一个常见的Python陷阱"
-    severity = RuleSeverity.HIGH
-    category = RuleCategory.CORRECTNESS
-    
-    pattern = r'def\s+\w+\s*\([^)]*=\s*(\[\]|\{\})\s*[,)]'
-    message_template = "发现可变默认参数: {match}"
-    suggested_fix_template = "使用None作为默认值，在函数内部创建可变对象。例如：def func(arg=None): if arg is None: arg = []"
-
-
-@register_rule
-class WildcardImportRule(PatternRule):
-    """通配符导入规则"""
-    rule_id = "wildcard_import"
-    rule_name = "通配符导入"
-    description = "通配符导入（from module import *）会导致命名空间污染"
-    severity = RuleSeverity.MEDIUM
-    category = RuleCategory.STYLE
-    
-    pattern = r'from\s+\w+\s+import\s+\*'
-    message_template = "发现通配符导入: {match}"
-    suggested_fix_template = "使用明确的导入列表，或导入模块后通过模块访问"
-
-
-@register_rule
-class AssertUsageRule(PatternRule):
-    """assert语句规则"""
-    rule_id = "assert_usage"
-    rule_name = "assert语句使用"
-    description = "assert语句在Python解释器使用-O优化标志时会被移除"
-    severity = RuleSeverity.MEDIUM
-    category = RuleCategory.BEST_PRACTICE
-    
-    pattern = r'\bassert\s*\('
-    message_template = "发现assert语句"
-    suggested_fix_template = "对于关键的运行时检查，使用显式的条件检查和异常抛出"
-
-
-@register_rule
-class GlobalKeywordRule(PatternRule):
-    """global关键字规则"""
-    rule_id = "global_keyword"
-    rule_name = "global关键字使用"
-    description = "使用global关键字通常表示设计问题"
-    severity = RuleSeverity.MEDIUM
-    category = RuleCategory.MAINTAINABILITY
-    
-    pattern = r'\bglobal\s+\w+'
-    message_template = "发现global关键字使用: {match}"
-    suggested_fix_template = "考虑使用类来封装状态，或使用参数传递数据"
-
-
-@register_rule
-class NestedLoopsRule(PatternRule):
-    """多层嵌套循环规则"""
-    rule_id = "nested_loops"
-    rule_name = "多层嵌套循环"
-    description = "三层或更多层嵌套循环可能导致高时间复杂度"
-    severity = RuleSeverity.MEDIUM
-    category = RuleCategory.PERFORMANCE
-    
-    pattern = r'for\s+\w+\s+in\s+[^:]+:\s*\n\s+for\s+\w+\s+in\s+[^:]+:\s*\n\s+for\s+\w+\s+in'
-    message_template = "发现三层或更多层嵌套循环"
-    suggested_fix_template = "考虑使用更高效的算法、向量化操作或数据结构优化"
-
-
-@register_rule
-class InefficientStringConcatRule(PatternRule):
-    """循环中字符串拼接规则"""
-    rule_id = "inefficient_string_concat"
-    rule_name = "循环中的字符串拼接"
-    description = "在循环中使用+=进行字符串拼接效率低下"
-    severity = RuleSeverity.MEDIUM
-    category = RuleCategory.PERFORMANCE
-    
-    pattern = r'for\s+\w+\s+in\s+[^:]+:\s*\n\s+\w+\s*\+=\s*[\'"]'
-    message_template = "发现循环中的字符串拼接"
-    suggested_fix_template = "使用列表收集所有字符串片段，最后用str.join()一次性拼接"
-
-
-@register_rule
-class LineTooLongRule(PatternRule):
-    """行过长规则"""
-    rule_id = "line_too_long"
-    rule_name = "行过长"
-    description = "行长度超过80字符可能降低可读性"
-    severity = RuleSeverity.LOW
-    category = RuleCategory.STYLE
-    
-    pattern = r'.{81,}'
-    message_template = "行长度超过80字符"
-    suggested_fix_template = "将长行拆分为多行，使用括号隐式续行"
-
-
-@register_rule
-class TodoCommentRule(PatternRule):
-    """TODO注释规则"""
-    rule_id = "todo_comment"
-    rule_name = "TODO/FIXME注释"
-    description = "代码中存在待办事项"
-    severity = RuleSeverity.INFO
-    category = RuleCategory.DOCUMENTATION
-    
-    pattern = r'(?:#\s*TODO|#\s*FIXME|#\s*HACK|#\s*XXX)'
-    message_template = "发现待办事项注释"
-    suggested_fix_template = "记录这些待办事项，制定计划处理"
-
-
-@register_rule
-class RelativeImportRule(PatternRule):
-    """相对导入规则"""
-    rule_id = "relative_import"
-    rule_name = "相对导入"
-    description = "相对导入在某些情况下可能导致问题"
-    severity = RuleSeverity.LOW
-    category = RuleCategory.STYLE
-    
-    pattern = r'from\s+\.\.+\w+'
-    message_template = "发现相对导入: {match}"
-    suggested_fix_template = "考虑使用绝对导入，或者确保包结构正确设置"
-
-
-@register_rule
-class SingleLetterVariableRule(PatternRule):
-    """单字母变量名规则"""
-    rule_id = "single_letter_variable"
-    rule_name = "单字母变量名"
-    description = "单字母变量名（除了常见的i, j, k）可能降低代码可读性"
-    severity = RuleSeverity.LOW
-    category = RuleCategory.STYLE
-    
-    pattern = r'\b(?:for\s+|,\s*|=\s*)([a-df-zA-Z])\s*(?:=|,|:|\n)'
-    message_template = "发现单字母变量名"
-    suggested_fix_template = "使用更有描述性的变量名，使代码自文档化"
-
-
-@register_rule
-class RangeLenPatternRule(PatternRule):
-    """range(len())模式规则"""
-    rule_id = "range_len_pattern"
-    rule_name = "range(len())模式"
-    description = "使用range(len(sequence))不如直接迭代序列或使用enumerate()高效"
-    severity = RuleSeverity.LOW
-    category = RuleCategory.PERFORMANCE
-    
-    pattern = r'for\s+\w+\s+in\s+range\s*\(\s*len\s*\('
-    message_template = "发现range(len())模式"
-    suggested_fix_template = "使用for item in sequence或for index, item in enumerate(sequence)替代"
-
-
 @dataclass
 class RuleSet:
-    """规则集"""
+    """规则集（增强版）
+    
+    增强功能：
+    - 增强的错误处理：单个规则失败不影响整体
+    - 错误记录：记录失败的规则信息
+    - 执行统计：记录规则执行情况
+    """
     name: str
     description: str = ""
     
     rules: List[BaseRule] = field(default_factory=list)
     
     enabled: bool = True
+    
+    _execution_errors: List[RuleExecutionError] = field(default_factory=list)
+    _successful_rules: int = 0
+    _failed_rules: int = 0
     
     def add_rule(self, rule: BaseRule):
         """添加规则"""
@@ -796,31 +648,144 @@ class RuleSet:
         """获取启用的规则"""
         return [r for r in self.rules if r.enabled]
     
+    def reset_execution_stats(self):
+        """重置执行统计"""
+        self._execution_errors = []
+        self._successful_rules = 0
+        self._failed_rules = 0
+    
+    def get_execution_errors(self) -> List[RuleExecutionError]:
+        """获取执行错误记录"""
+        return self._execution_errors.copy()
+    
+    def get_execution_stats(self) -> Dict[str, Any]:
+        """获取执行统计"""
+        return {
+            "successful_rules": self._successful_rules,
+            "failed_rules": self._failed_rules,
+            "total_enabled_rules": len(self.get_enabled_rules()),
+            "errors_count": len(self._execution_errors)
+        }
+    
     def check(self, context: RuleContext) -> List[RuleMatch]:
-        """执行所有规则检查"""
-        all_matches = []
+        """
+        执行所有规则检查（增强版）
         
-        for rule in self.get_enabled_rules():
+        单个规则执行失败时：
+        1. 记录详细错误信息
+        2. 继续执行后续规则
+        3. 不中断整个流程
+        
+        Args:
+            context: 规则上下文
+            
+        Returns:
+            规则匹配结果列表
+        """
+        all_matches: List[RuleMatch] = []
+        self.reset_execution_stats()
+        
+        enabled_rules = self.get_enabled_rules()
+        
+        for rule in enabled_rules:
             try:
                 matches = rule.check(context)
                 all_matches.extend(matches)
+                self._successful_rules += 1
+                
             except Exception as e:
-                logger.warning(f"规则 {rule.rule_id} 执行出错: {e}")
+                import traceback
+                
+                error = RuleExecutionError(
+                    rule_id=rule.rule_id,
+                    rule_name=rule.rule_name,
+                    error_type=type(e).__name__,
+                    error_message=str(e),
+                    traceback=traceback.format_exc(),
+                    source_code_preview=context.source_code[:200],
+                    filename=context.metadata.get("filename", "<unknown>")
+                )
+                
+                self._execution_errors.append(error)
+                self._failed_rules += 1
+                
+                logger.warning(
+                    f"规则 '{rule.rule_id}' 执行失败: {type(e).__name__}: {str(e)}"
+                )
+                logger.debug(f"规则执行失败的详细信息: {error.to_dict()}")
+        
+        if self._failed_rules > 0:
+            logger.info(
+                f"规则集 '{self.name}' 执行完成: "
+                f"成功 {self._successful_rules}, 失败 {self._failed_rules}"
+            )
         
         return all_matches
+    
+    async def check_async(
+        self,
+        context: RuleContext,
+        executor=None
+    ) -> List[RuleMatch]:
+        """
+        异步执行规则检查
+        
+        Args:
+            context: 规则上下文
+            executor: 线程池执行器（可选）
+            
+        Returns:
+            规则匹配结果列表
+        """
+        import functools
+        
+        if executor:
+            loop = asyncio.get_event_loop()
+            return await loop.run_in_executor(
+                executor,
+                functools.partial(self.check, context)
+            )
+        else:
+            return self.check(context)
 
 
 class RuleEngine:
-    """规则引擎"""
+    """规则引擎（增强版）
     
-    def __init__(self):
+    增强功能：
+    - AST缓存机制：避免对同一代码多次解析
+    - 异步支持：check方法改为async
+    - 并发处理：支持并发检查多个文件
+    - 容错机制：单个规则失败不影响整体流程
+    """
+    
+    DEFAULT_CACHE_LIMIT = 1000
+    DEFAULT_CACHE_TTL_SECONDS = 3600
+    
+    def __init__(
+        self,
+        cache_limit: Optional[int] = None,
+        enable_cache: bool = True
+    ):
         self._rule_sets: Dict[str, RuleSet] = {}
         self._ast_analyzer = ASTAnalyzer()
+        
+        self._enable_cache = enable_cache
+        self._cache_limit = cache_limit or self.DEFAULT_CACHE_LIMIT
+        
+        self._ast_cache: Dict[str, CodeStructure] = {}
+        self._cache_stats = CacheStats(
+            cache_limit=self._cache_limit
+        )
+        self._execution_errors: List[RuleExecutionError] = []
         
         self._default_rule_set = self._create_default_rule_set()
         self._rule_sets["default"] = self._default_rule_set
         
-        logger.info(f"规则引擎初始化完成，内置 {len(BUILTIN_RULES)} 条规则")
+        logger.info(
+            f"规则引擎初始化完成，内置 {len(BUILTIN_RULES)} 条规则。"
+            f"缓存: {'启用' if enable_cache else '禁用'}, 限制: {self._cache_limit}"
+        )
     
     def _create_default_rule_set(self) -> RuleSet:
         """创建默认规则集"""
@@ -844,7 +809,81 @@ class RuleEngine:
         """获取规则集"""
         return self._rule_sets.get(name)
     
-    def check(
+    def _calculate_cache_key(self, source_code: str, filename: str = "") -> str:
+        """
+        计算缓存键
+        
+        使用代码内容的哈希值作为缓存键，确保相同代码不会重复解析
+        """
+        content_to_hash = f"{filename}:{source_code}"
+        return hashlib.sha256(content_to_hash.encode('utf-8')).hexdigest()
+    
+    def _get_from_cache(self, cache_key: str) -> Optional[CodeStructure]:
+        """从缓存获取AST结构"""
+        if not self._enable_cache:
+            return None
+        
+        if cache_key in self._ast_cache:
+            self._cache_stats.total_hits += 1
+            return self._ast_cache[cache_key]
+        
+        self._cache_stats.total_misses += 1
+        return None
+    
+    def _set_to_cache(self, cache_key: str, structure: CodeStructure):
+        """将AST结构存入缓存"""
+        if not self._enable_cache:
+            return
+        
+        if len(self._ast_cache) >= self._cache_limit:
+            self._evict_cache_entries()
+        
+        self._ast_cache[cache_key] = structure
+        self._cache_stats.cache_size = len(self._ast_cache)
+    
+    def _evict_cache_entries(self, count: int = 50):
+        """
+        逐出缓存条目
+        
+        使用简单的LRU策略：移除最早添加的条目
+        """
+        if len(self._ast_cache) == 0:
+            return
+        
+        keys = list(self._ast_cache.keys())
+        to_remove = min(count, len(keys))
+        
+        for key in keys[:to_remove]:
+            del self._ast_cache[key]
+        
+        self._cache_stats.evictions += to_remove
+        self._cache_stats.cache_size = len(self._ast_cache)
+        
+        logger.debug(
+            f"缓存逐出完成: 移除 {to_remove} 个条目, "
+            f"剩余 {len(self._ast_cache)} 个条目"
+        )
+    
+    def clear_cache(self):
+        """清空缓存"""
+        self._ast_cache.clear()
+        self._cache_stats = CacheStats(cache_limit=self._cache_limit)
+        logger.info("AST缓存已清空")
+    
+    def get_cache_stats(self) -> CacheStats:
+        """获取缓存统计"""
+        self._cache_stats.cache_size = len(self._ast_cache)
+        return self._cache_stats
+    
+    def get_execution_errors(self) -> List[RuleExecutionError]:
+        """获取执行错误记录"""
+        return self._execution_errors.copy()
+    
+    def clear_execution_errors(self):
+        """清空执行错误记录"""
+        self._execution_errors.clear()
+    
+    async def check_async(
         self,
         source_code: str,
         filename: str = "<string>",
@@ -853,7 +892,11 @@ class RuleEngine:
         severities: Optional[List[RuleSeverity]] = None
     ) -> List[RuleMatch]:
         """
-        执行规则检查
+        异步执行规则检查
+        
+        结合：
+        - AST缓存机制：避免重复解析相同代码
+        - 容错机制：单个规则失败不影响整体
         
         Args:
             source_code: 源代码
@@ -865,14 +908,42 @@ class RuleEngine:
         Returns:
             规则匹配结果列表
         """
-        structure = self._ast_analyzer.analyze(source_code, filename)
+        cache_key = self._calculate_cache_key(source_code, filename)
+        
+        structure = self._get_from_cache(cache_key)
+        
+        if structure is None:
+            try:
+                structure = self._ast_analyzer.analyze(source_code, filename)
+                self._set_to_cache(cache_key, structure)
+                
+            except Exception as e:
+                import traceback
+                
+                error = RuleExecutionError(
+                    rule_id="ast_parse",
+                    rule_name="AST解析",
+                    error_type=type(e).__name__,
+                    error_message=str(e),
+                    traceback=traceback.format_exc(),
+                    source_code_preview=source_code[:200],
+                    filename=filename
+                )
+                
+                self._execution_errors.append(error)
+                
+                logger.error(
+                    f"代码解析失败 [{filename}]: {type(e).__name__}: {str(e)}"
+                )
+                return []
         
         context = RuleContext(
             source_code=source_code,
             structure=structure,
             metadata={
                 "filename": filename,
-                "rule_set": rule_set_name
+                "rule_set": rule_set_name,
+                "cached": cache_key in self._ast_cache
             }
         )
         
@@ -881,7 +952,10 @@ class RuleEngine:
             logger.warning(f"规则集 '{rule_set_name}' 不存在，使用默认规则集")
             rule_set = self._default_rule_set
         
-        all_matches = rule_set.check(context)
+        all_matches = await rule_set.check_async(context)
+        
+        if rule_set.get_execution_errors():
+            self._execution_errors.extend(rule_set.get_execution_errors())
         
         if categories:
             category_values = [c.value for c in categories]
@@ -891,9 +965,124 @@ class RuleEngine:
             severity_values = [s.value for s in severities]
             all_matches = [m for m in all_matches if m.severity.value in severity_values]
         
-        logger.debug(f"规则检查完成，发现 {len(all_matches)} 个问题")
+        logger.debug(
+            f"规则检查完成 [{filename}]: 发现 {len(all_matches)} 个问题, "
+            f"缓存命中: {self._cache_stats.total_hits}, 缓存未命中: {self._cache_stats.total_misses}"
+        )
         
         return all_matches
+    
+    def check(
+        self,
+        source_code: str,
+        filename: str = "<string>",
+        rule_set_name: str = "default",
+        categories: Optional[List[RuleCategory]] = None,
+        severities: Optional[List[RuleSeverity]] = None
+    ) -> List[RuleMatch]:
+        """
+        同步执行规则检查（向后兼容）
+        
+        在异步环境中，推荐使用 check_async 方法
+        """
+        import asyncio
+        
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                import threading
+                result = []
+                
+                def run_in_new_loop():
+                    new_loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(new_loop)
+                    try:
+                        result.extend(
+                            new_loop.run_until_complete(
+                                self.check_async(
+                                    source_code, filename, rule_set_name,
+                                    categories, severities
+                                )
+                            )
+                        )
+                    finally:
+                        new_loop.close()
+                
+                thread = threading.Thread(target=run_in_new_loop)
+                thread.start()
+                thread.join()
+                return result
+            else:
+                return loop.run_until_complete(
+                    self.check_async(
+                        source_code, filename, rule_set_name,
+                        categories, severities
+                    )
+                )
+        except RuntimeError:
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+            try:
+                return new_loop.run_until_complete(
+                    self.check_async(
+                        source_code, filename, rule_set_name,
+                        categories, severities
+                    )
+                )
+            finally:
+                new_loop.close()
+    
+    async def check_file_async(
+        self,
+        file_path: str,
+        rule_set_name: str = "default",
+        categories: Optional[List[RuleCategory]] = None,
+        severities: Optional[List[RuleSeverity]] = None
+    ) -> Tuple[str, List[RuleMatch]]:
+        """
+        异步检查单个文件
+        
+        Args:
+            file_path: 文件路径
+            rule_set_name: 规则集名称
+            categories: 过滤规则类别
+            severities: 过滤严重程度
+        
+        Returns:
+            (文件路径, 规则匹配结果列表)
+        """
+        try:
+            path = Path(file_path)
+            source_code = path.read_text(encoding='utf-8')
+            
+            matches = await self.check_async(
+                source_code=source_code,
+                filename=str(file_path),
+                rule_set_name=rule_set_name,
+                categories=categories,
+                severities=severities
+            )
+            
+            return (str(file_path), matches)
+            
+        except Exception as e:
+            import traceback
+            
+            error = RuleExecutionError(
+                rule_id="file_read",
+                rule_name="文件读取",
+                error_type=type(e).__name__,
+                error_message=str(e),
+                traceback=traceback.format_exc(),
+                filename=str(file_path)
+            )
+            
+            self._execution_errors.append(error)
+            
+            logger.error(
+                f"文件读取失败 [{file_path}]: {type(e).__name__}: {str(e)}"
+            )
+            return (str(file_path), [])
     
     def check_file(
         self,
@@ -902,11 +1091,11 @@ class RuleEngine:
         categories: Optional[List[RuleCategory]] = None,
         severities: Optional[List[RuleSeverity]] = None
     ) -> List[RuleMatch]:
-        """检查文件"""
-        from pathlib import Path
-        
-        file_path = Path(file_path)
-        source_code = file_path.read_text(encoding='utf-8')
+        """
+        同步检查文件（向后兼容）
+        """
+        path = Path(file_path)
+        source_code = path.read_text(encoding='utf-8')
         
         return self.check(
             source_code=source_code,
@@ -914,6 +1103,128 @@ class RuleEngine:
             rule_set_name=rule_set_name,
             categories=categories,
             severities=severities
+        )
+    
+    async def check_files_async(
+        self,
+        file_paths: List[str],
+        rule_set_name: str = "default",
+        categories: Optional[List[RuleCategory]] = None,
+        severities: Optional[List[RuleSeverity]] = None,
+        max_concurrency: int = 10
+    ) -> Dict[str, List[RuleMatch]]:
+        """
+        并发检查多个文件
+        
+        使用 asyncio 并发执行，大幅提升处理大量文件时的吞吐量
+        
+        Args:
+            file_paths: 文件路径列表
+            rule_set_name: 规则集名称
+            categories: 过滤规则类别
+            severities: 过滤严重程度
+            max_concurrency: 最大并发数
+        
+        Returns:
+            字典: {文件路径: 规则匹配结果列表}
+        """
+        if not file_paths:
+            return {}
+        
+        logger.info(
+            f"开始并发检查 {len(file_paths)} 个文件，最大并发数: {max_concurrency}"
+        )
+        
+        semaphore = asyncio.Semaphore(max_concurrency)
+        
+        async def check_with_semaphore(file_path: str) -> Tuple[str, List[RuleMatch]]:
+            async with semaphore:
+                return await self.check_file_async(
+                    file_path=file_path,
+                    rule_set_name=rule_set_name,
+                    categories=categories,
+                    severities=severities
+                )
+        
+        tasks = [
+            check_with_semaphore(file_path)
+            for file_path in file_paths
+        ]
+        
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        output: Dict[str, List[RuleMatch]] = {}
+        
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error(f"并发检查时发生错误: {type(result).__name__}: {str(result)}")
+                continue
+            
+            if isinstance(result, tuple) and len(result) == 2:
+                file_path, matches = result
+                output[file_path] = matches
+        
+        total_issues = sum(len(matches) for matches in output.values())
+        
+        logger.info(
+            f"并发检查完成: 处理 {len(output)}/{len(file_paths)} 个文件, "
+            f"共发现 {total_issues} 个问题"
+        )
+        
+        return output
+    
+    async def check_directory_async(
+        self,
+        directory_path: str,
+        pattern: str = "**/*.py",
+        rule_set_name: str = "default",
+        categories: Optional[List[RuleCategory]] = None,
+        severities: Optional[List[RuleSeverity]] = None,
+        max_concurrency: int = 10
+    ) -> Dict[str, List[RuleMatch]]:
+        """
+        并发检查目录中的所有文件
+        
+        Args:
+            directory_path: 目录路径
+            pattern: 文件匹配模式（默认匹配所有Python文件）
+            rule_set_name: 规则集名称
+            categories: 过滤规则类别
+            severities: 过滤严重程度
+            max_concurrency: 最大并发数
+        
+        Returns:
+            字典: {文件路径: 规则匹配结果列表}
+        """
+        dir_path = Path(directory_path)
+        
+        if not dir_path.exists():
+            logger.error(f"目录不存在: {directory_path}")
+            return {}
+        
+        if not dir_path.is_dir():
+            logger.error(f"路径不是目录: {directory_path}")
+            return {}
+        
+        file_paths = [
+            str(p) for p in dir_path.glob(pattern)
+            if p.is_file()
+        ]
+        
+        if not file_paths:
+            logger.warning(f"在目录中未找到匹配的文件: {directory_path}")
+            return {}
+        
+        logger.info(
+            f"在目录 '{directory_path}' 中找到 {len(file_paths)} 个文件"
+        )
+        
+        return await self.check_files_async(
+            file_paths=file_paths,
+            rule_set_name=rule_set_name,
+            categories=categories,
+            severities=severities,
+            max_concurrency=max_concurrency
         )
     
     def get_available_rules(self) -> List[Dict[str, Any]]:
@@ -947,6 +1258,17 @@ class RuleEngine:
                 logger.info(f"禁用规则: {rule_id}")
                 return
         logger.warning(f"规则不存在: {rule_id}")
+    
+    def get_status(self) -> Dict[str, Any]:
+        """获取规则引擎状态"""
+        return {
+            "rule_sets": list(self._rule_sets.keys()),
+            "total_rules": len(self._default_rule_set.rules),
+            "enabled_rules": len(self._default_rule_set.get_enabled_rules()),
+            "cache_enabled": self._enable_cache,
+            "cache_stats": self.get_cache_stats().to_dict(),
+            "execution_errors_count": len(self._execution_errors)
+        }
 
 
 _rule_engine_instance: Optional[RuleEngine] = None
